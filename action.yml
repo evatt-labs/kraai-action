@@ -1,0 +1,40 @@
+name: kraai gate
+description: Scan after a deployment and fail when it opened a new privilege escalation path.
+branding:
+  icon: shield
+  color: purple
+inputs:
+  organization-id:
+    description: The id of your organization in kraai.
+    required: true
+  token:
+    description: An agent token with the Member role. Keep it in a secret.
+    required: true
+  fail-on:
+    description: "escalation: new paths to admin, and new ones that let strangers change something. any: every new path."
+    default: escalation
+  since:
+    description: Count paths from this time on, as ISO 8601 with a zone. Overrides window-minutes.
+    default: ""
+  window-minutes:
+    description: Also count what other scans found this long before this one.
+    default: "60"
+  timeout-minutes:
+    description: Give up on the scan after this long.
+    default: "30"
+  api-url:
+    description: The address of the API.
+    default: https://api.kraai.dev
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: python3 -I "$GITHUB_ACTION_PATH/kraai_gate.py"
+      env:
+        KRAAI_ORG_ID: ${{ inputs.organization-id }}
+        KRAAI_TOKEN: ${{ inputs.token }}
+        KRAAI_FAIL_ON: ${{ inputs.fail-on }}
+        KRAAI_SINCE: ${{ inputs.since }}
+        KRAAI_WINDOW_MINUTES: ${{ inputs.window-minutes }}
+        KRAAI_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        KRAAI_API_URL: ${{ inputs.api-url }}
