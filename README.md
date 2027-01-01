@@ -6,9 +6,9 @@ Scans your cloud accounts with [kraai](https://kraai.dev) after a deployment, an
 
 Needs Python 3.11 or newer on the runner, which GitHub's own runners have.
 
-1. In kraai, add an agent with the Member role and create a token for it.
+1. Run a scan in kraai first. Then add an agent with the role Member, and create a token with the role limit Member. The gate fails once the token expires.
 2. Save the token as a secret named `KRAAI_TOKEN`.
-3. Note the time before you deploy, and add the gate after:
+3. Your organization ID is in the address under the new token, after `/app/tenants/`. Note the time before you deploy, and add the gate after, in the same job:
 
 ```yaml
 - run: echo "DEPLOY_STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
