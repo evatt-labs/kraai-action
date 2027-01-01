@@ -189,9 +189,12 @@ def _refusal(status: int, answer: Json) -> str:
     hints = {
         "plan_required": "the CI gate needs the Team plan",
         "not_found": "check the organization id and the token",
-        "forbidden": "the agent of this token needs the Member role",
+        "forbidden": "the agent and the role limit of its token both need Member",
     }
-    return f"kraai answered {status} {code}. {hints.get(code, '')}".strip()
+    hint = hints.get(code, "")
+    if status == 401:
+        hint = "the token is wrong, revoked or expired"
+    return f"kraai answered {status} {code}. {hint}".strip()
 
 
 def _plain(value: object) -> str:
