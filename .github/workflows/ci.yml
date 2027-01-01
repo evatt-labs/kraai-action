@@ -1,0 +1,68 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.14.0
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends just
+      - run: just validate
+      # The oldest version that the README promises.
+      - run: uv run --no-project --python 3.11 python -m unittest discover -s tests -t .
+
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends just
+      - run: just integration
+      - name: Run the action where nothing answers
+        id: gate
+        continue-on-error: true
+        uses: ./ # zizmor: ignore[self-repository] the local path works on every runner
+        with:
+          organization-id: 00000000-0000-0000-0000-000000000000
+          token: not-a-token
+          api-url: https://127.0.0.1:9
+      - name: It must not have passed
+        env:
+          OUTCOME: ${{ steps.gate.outcome }}
+        run: test "$OUTCOME" = failure
+
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.14.0
+      - name: Install just and trivy
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends just
+          work="$(mktemp -d)"
+          curl --fail --silent --show-error --location --output "$work/trivy.tar.gz" \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $work/trivy.tar.gz" | sha256sum --check
+          sudo tar --extract --gzip --file "$work/trivy.tar.gz" --directory /usr/local/bin trivy
+      - run: just scan
