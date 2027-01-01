@@ -1,7 +1,10 @@
+import contextlib
+import io
 import json
 import unittest
 import uuid
 from datetime import UTC, datetime, timedelta
+from unittest import mock
 
 import kraai_gate as gate
 
@@ -17,10 +20,12 @@ def change(digest="a", *, escalation="vertical", kind="user", caps=("grant",), a
         "escalation": escalation,
         "principal_kind": kind,
         "capabilities": list(caps),
-        "principal_name": "bob\n::error::x",
+        "principal_name": "bob\n::error::x ##vso[task.complete]",
         "account_name": "prod",
         "cause": "settings",
         "scan_started_at": at.isoformat(),
+        "scan_id": "ours",
+        "change": "new",
     }
 
 
@@ -30,7 +35,12 @@ class Fake:
     def __init__(self, changes=(), paths=None, scan=None):
         self.changes = list(changes)
         self.paths = paths
+        self.earlier = []
+        self.report_of = "ours"
         self.scan = {
+            "id": "ours",
+            "grade": {"letter": "A"},
+            "ended_at": NOW.isoformat(),
             "state": "done",
             "compared_scan_id": "x",
             "requested_at": NOW.isoformat(),
@@ -51,11 +61,13 @@ class Fake:
             return answer
         path = url.split(ORG)[1]
         if method == "POST":
-            return 202, b""
+            return 202, b"null"
         if path.startswith("/scans/"):
             return 200, json.dumps({"scan": self.scan}).encode()
         rows = self.changes
-        if path.startswith("/paths"):
+        if path.startswith("/scans?"):
+            rows = [self.scan, *self.earlier]
+        elif path.startswith("/paths"):
             rows = self.paths
             if rows is None:
                 rows = [
@@ -64,7 +76,9 @@ class Fake:
                 ]
         page = int(url.rsplit("page=", 1)[1])
         cut = rows[(page - 1) * gate.PAGE : page * gate.PAGE]
-        return 200, json.dumps({"table": {"rows": cut, "total": len(rows)}}).encode()
+        table = {"rows": cut, "total": len(rows)}
+        of = {"id": self.report_of}
+        return 200, json.dumps({"scan": of, "table": table}).encode()
 
     async def sleep(self, seconds):
         self.clock += timedelta(seconds=seconds)
@@ -101,13 +115,47 @@ class Judging(unittest.IsolatedAsyncioTestCase):
         held = [{"path_digest": "a", "acceptance": "expired"}]
         self.assertEqual(await Fake([change()], held).run(), gate.NEW_PATHS)
 
+    async def test_changed_paths_count_and_gone_ones_do_not(self):
+        changed = {**change(), "change": "changed"}
+        self.assertEqual(await Fake([changed]).run(), gate.NEW_PATHS)
+        gone = {**change(), "change": "gone"}
+        self.assertEqual(await Fake([gone]).run(), gate.PASSED)
+
+    async def test_strangers_are_all_outside_of_what_was_read(self):
+        for kind in ("outsider", "outside_account", "foreign_code"):
+            row = change(escalation="lateral", kind=kind, caps=["destroy"])
+            self.assertEqual(await Fake([row]).run(), gate.NEW_PATHS, kind)
+
+    async def test_a_scan_that_ran_during_the_deployment_counts(self):
+        asked = NOW - timedelta(hours=3)
+        row = {**change(at=asked), "scan_id": "daily"}
+        daily = {
+            "id": "daily",
+            "requested_at": asked.isoformat(),
+            "ended_at": (NOW - timedelta(minutes=5)).isoformat(),
+        }
+        fake = Fake([row])
+        fake.earlier = [daily]
+        since = (NOW - timedelta(minutes=10)).isoformat()
+        self.assertEqual(await fake.run(KRAAI_SINCE=since), gate.NEW_PATHS)
+        fake = Fake([row])
+        fake.earlier = [{**daily, "ended_at": asked.isoformat()}]
+        self.assertEqual(await fake.run(KRAAI_SINCE=since), gate.PASSED)
+
     async def test_the_window_counts_from_the_scan(self):
         old = change(at=NOW - timedelta(minutes=61))
         earlier = change(at=NOW - timedelta(minutes=59))
-        self.assertEqual(await Fake([old]).run(), gate.PASSED)
-        self.assertEqual(await Fake([earlier]).run(), gate.NEW_PATHS)
+
+        def fake(row, minutes):
+            found = Fake([{**row, "scan_id": "earlier"}])
+            at = (NOW - timedelta(minutes=minutes)).isoformat()
+            found.earlier = [{"id": "earlier", "requested_at": at, "ended_at": at}]
+            return found
+
+        self.assertEqual(await fake(old, 61).run(), gate.PASSED)
+        self.assertEqual(await fake(earlier, 59).run(), gate.NEW_PATHS)
         since = (NOW - timedelta(hours=2)).isoformat()
-        self.assertEqual(await Fake([old]).run(KRAAI_SINCE=since), gate.NEW_PATHS)
+        self.assertEqual(await fake(old, 61).run(KRAAI_SINCE=since), gate.NEW_PATHS)
 
     async def test_reads_every_page(self):
         rows = [change(str(n), escalation="lateral") for n in range(gate.PAGE)]
@@ -120,6 +168,7 @@ class Judging(unittest.IsolatedAsyncioTestCase):
         for line in fake.said:
             self.assertNotIn("\n", line)
             self.assertFalse(line.lstrip().startswith("::"))
+            self.assertNotIn("##", line)
 
 
 class Failing(unittest.IsolatedAsyncioTestCase):
@@ -131,6 +180,28 @@ class Failing(unittest.IsolatedAsyncioTestCase):
     async def test_a_scan_that_did_not_work_is_no_pass(self):
         for state in ("failed", "incomplete"):
             await self.assert_not_checked(Fake(scan={"state": state}), state)
+
+    async def test_something_unread_is_no_pass_unless_allowed(self):
+        await self.assert_not_checked(Fake(scan={"grade": None}), "could hide")
+        fake = Fake(scan={"grade": None})
+        self.assertEqual(await fake.run(KRAAI_ALLOW_UNREAD="true"), gate.PASSED)
+        self.assertTrue(any(line.startswith("Warning") for line in fake.said))
+
+    async def test_a_report_of_another_scan_is_no_pass(self):
+        fake = Fake()
+        fake.report_of = "newer"
+        await self.assert_not_checked(fake, "another scan ended")
+
+    async def test_a_time_to_come_is_no_pass(self):
+        since = (NOW + timedelta(minutes=2)).isoformat()
+        await self.assert_not_checked(Fake(), "later than", KRAAI_SINCE=since)
+
+    def test_a_crash_is_not_taken_for_new_paths(self):
+        broken = mock.patch.object(gate, "settings_from", side_effect=KeyError(TOKEN))
+        errors = io.StringIO()
+        with broken, contextlib.redirect_stderr(errors):
+            self.assertEqual(gate.main(), gate.NOT_CHECKED)
+        self.assertNotIn(TOKEN, errors.getvalue())
 
     async def test_a_first_report_is_no_pass(self):
         await self.assert_not_checked(
@@ -179,6 +250,12 @@ class Failing(unittest.IsolatedAsyncioTestCase):
             {"KRAAI_ORG_ID": "../x"},
             {"KRAAI_FAIL_ON": "never"},
             {"KRAAI_SINCE": "2030-01-01T00:00:00"},
+            {"KRAAI_TOKEN": "one\ntwo"},
+            {"KRAAI_TOKEN": "caf\u00e9"},
+            {"KRAAI_WINDOW_MINUTES": "-1"},
+            {"KRAAI_WINDOW_MINUTES": "9" * 30},
+            {"KRAAI_TIMEOUT_MINUTES": "0"},
+            {"KRAAI_ALLOW_UNREAD": "yes"},
         ]:
             with self.subTest(env=env), self.assertRaises(gate.NotChecked):
                 gate.settings_from({**ENV, **env})

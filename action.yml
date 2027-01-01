@@ -22,6 +22,9 @@ inputs:
   timeout-minutes:
     description: Give up on the scan after this long.
     default: "30"
+  allow-unread:
+    description: Pass also when kraai could not read something that can hide a path.
+    default: "false"
   api-url:
     description: The address of the API.
     default: https://api.kraai.dev
@@ -29,7 +32,12 @@ runs:
   using: composite
   steps:
     - shell: bash
-      run: python3 -I "$GITHUB_ACTION_PATH/kraai_gate.py"
+      run: |
+        if ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+          echo "kraai could not check: it needs Python 3.11 or newer." >&2
+          exit 2
+        fi
+        python3 -I "$GITHUB_ACTION_PATH/kraai_gate.py"
       env:
         KRAAI_ORG_ID: ${{ inputs.organization-id }}
         KRAAI_TOKEN: ${{ inputs.token }}
@@ -37,4 +45,5 @@ runs:
         KRAAI_SINCE: ${{ inputs.since }}
         KRAAI_WINDOW_MINUTES: ${{ inputs.window-minutes }}
         KRAAI_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        KRAAI_ALLOW_UNREAD: ${{ inputs.allow-unread }}
         KRAAI_API_URL: ${{ inputs.api-url }}

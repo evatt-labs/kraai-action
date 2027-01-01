@@ -25,6 +25,9 @@ PASSED, NEW_PATHS, NOT_CHECKED = 0, 1, 2
 PAGE = 200
 ATTEMPTS = 5
 MAX_PAGES = 500
+LONGEST = timedelta(days=30)
+# Whoever is not one of yours: anyone, an account that was not read, other code.
+STRANGERS = frozenset({"outsider", "outside_account", "foreign_code"})
 EXEMPT = frozenset({"mitigated", "accepted"})
 FAIL_ON = ("escalation", "any")
 
@@ -48,6 +51,7 @@ class Settings:
     since: datetime | None
     window: timedelta
     timeout: timedelta
+    allow_unread: bool
 
     def __repr__(self) -> str:
         return f"Settings(api_url={self.api_url!r}, org_id={self.org_id!r})"
@@ -63,6 +67,12 @@ def settings_from(env: Mapping[str, str]) -> Settings:
     token = read("KRAAI_TOKEN")
     if not token:
         raise NotChecked("KRAAI_TOKEN is empty")
+    # Anything else would fail in the request, with the token in the error.
+    if not (token.isascii() and token.isprintable() and " " not in token):
+        raise NotChecked("KRAAI_TOKEN has characters that no token has")
+    allow_unread = read("KRAAI_ALLOW_UNREAD", "false")
+    if allow_unread not in ("true", "false"):
+        raise NotChecked("KRAAI_ALLOW_UNREAD has to be true or false")
     fail_on = read("KRAAI_FAIL_ON", "escalation")
     if fail_on not in FAIL_ON:
         raise NotChecked(f"KRAAI_FAIL_ON has to be one of: {', '.join(FAIL_ON)}")
@@ -71,11 +81,15 @@ def settings_from(env: Mapping[str, str]) -> Settings:
         since = _time(read("KRAAI_SINCE")) if read("KRAAI_SINCE") else None
         window = timedelta(minutes=int(read("KRAAI_WINDOW_MINUTES", "60")))
         timeout = timedelta(minutes=int(read("KRAAI_TIMEOUT_MINUTES", "30")))
-    except ValueError as error:
+    except (ValueError, OverflowError) as error:
         raise NotChecked(
             "KRAAI_ORG_ID, KRAAI_SINCE or a number of minutes is not valid"
         ) from error
-    return Settings(api_url, org_id, token, fail_on, since, window, timeout)
+    if not (timedelta(0) <= window <= LONGEST and timedelta(0) < timeout <= LONGEST):
+        raise NotChecked("a number of minutes is negative, zero or far too large")
+    return Settings(
+        api_url, org_id, token, fail_on, since, window, timeout, allow_unread == "true"
+    )
 
 
 def _time(text: str) -> datetime:
@@ -153,9 +167,12 @@ class Api:
         if status == 0:
             raise NotChecked("kraai did not answer")
         try:
-            found = json.loads(answer) if answer else {}
+            found = json.loads(answer) if answer else None
         except ValueError as error:
             raise NotChecked(f"kraai answered {status} without JSON") from error
+        # Starting a scan is answered with `null`.
+        if found is None:
+            found = {}
         if not isinstance(found, dict):
             raise NotChecked(f"kraai answered {status} with something unexpected")
         return status, found
@@ -179,7 +196,10 @@ def _refusal(status: int, answer: Json) -> str:
 
 def _plain(value: object) -> str:
     """Text from outside, made harmless for a log that a CI system reads."""
-    return "".join(one if one.isprintable() else "?" for one in str(value))
+    # `##[` and `##vso[` are commands too, wherever they stand in a line.
+    return "".join(
+        one if one.isprintable() and one != "#" else "?" for one in str(value)
+    )
 
 
 async def scan(
@@ -221,12 +241,19 @@ async def _wait(
     await sleep(10)
 
 
-async def _rows(api: Api, path: str, query: str) -> AsyncIterator[Json]:
+async def _rows(
+    api: Api, path: str, query: str, report_of: str | None = None
+) -> AsyncIterator[Json]:
+    """Every row, and with `report_of`, only of the report of that scan."""
     for page in range(1, MAX_PAGES + 1):
         found = await api.get(f"{path}?{query}size={PAGE}&page={page}")
         table = found.get("table")
         if not isinstance(table, dict) or found.get("is_outdated"):
-            raise NotChecked("the newest report cannot be read")
+            raise NotChecked("the report cannot be read")
+        if report_of is not None:
+            of = found.get("scan")
+            if not isinstance(of, dict) or of.get("id") != report_of:
+                raise NotChecked("another scan ended meanwhile. Run the check again")
         for row in table["rows"]:
             yield row
         if page * PAGE >= table["total"]:
@@ -234,20 +261,44 @@ async def _rows(api: Api, path: str, query: str) -> AsyncIterator[Json]:
     raise NotChecked("there are too many rows to read")
 
 
-async def new_paths(api: Api, since: datetime, fail_on: str) -> list[Json]:
-    """The paths that appeared since then, are still there, and nobody exempted."""
-    found: dict[str, Json] = {}
-    async for row in _rows(api, "/changes", "filter=change.eq.new&"):
-        # The newest come first.
-        if _time(str(row["scan_started_at"])) < since:
+async def scans_since(api: Api, since: datetime, ours: Json) -> dict[str, datetime]:
+    """The scans that ended since then, and when each was asked for.
+
+    A change is dated by when its scan was asked for. One that was already running
+    during the deployment was asked for before it, and can still have seen it.
+    """
+    found = {str(ours["id"]): _time(str(ours["requested_at"]))}
+    async for row in _rows(api, "/scans", "order=requested_at.desc&"):
+        if row["ended_at"] is None:
+            continue
+        # Only one runs at a time, so all before this one ended earlier still.
+        if _time(str(row["ended_at"])) < since:
             break
+        found[str(row["id"])] = _time(str(row["requested_at"]))
+    return found
+
+
+async def new_paths(api: Api, since: datetime, ours: Json, fail_on: str) -> list[Json]:
+    """The paths that appeared or changed, are still there, and nobody exempted.
+
+    Changed counts, because a path whose review was removed is not a new one.
+    """
+    counted = await scans_since(api, since, ours)
+    oldest = min(counted.values())
+    own = str(ours["id"])
+    found: dict[str, Json] = {}
+    async for row in _rows(api, "/changes", "", own):
+        # The newest come first.
+        if _time(str(row["scan_started_at"])) < oldest:
+            break
+        if str(row["scan_id"]) not in counted or row["change"] == "gone":
+            continue
         if fail_on == "any" or _is_serious(row):
             found[str(row["path_digest"])] = row
-    if not found:
-        return []
+    # Read also with nothing found, so that a newer report is noticed.
     current = {
         str(row["path_digest"])
-        async for row in _rows(api, "/paths", "")
+        async for row in _rows(api, "/paths", "", own)
         if row["acceptance"] not in EXEMPT
     }
     return [row for digest, row in found.items() if digest in current]
@@ -257,7 +308,7 @@ def _is_serious(row: Json) -> bool:
     """Ends able to grant access, or lets a stranger do more than read."""
     capabilities = row["capabilities"]
     assert isinstance(capabilities, list)
-    stranger = row["principal_kind"] == "outsider" and set(capabilities) != {"read"}
+    stranger = row["principal_kind"] in STRANGERS and set(capabilities) != {"read"}
     return row["escalation"] == "vertical" or stranger
 
 
@@ -273,24 +324,35 @@ async def run(
     ours = await scan(
         api, scan_id(started), started + settings.timeout, now, sleep, say
     )
+    if ours.get("grade") is None:
+        # kraai gives none when something that can hide a path was not read.
+        unread = (
+            "something that could hide a path was not read. See the report in kraai"
+        )
+        if not settings.allow_unread:
+            raise NotChecked(f"{unread}, or set allow-unread")
+        say(f"Warning: {unread}.")
     if ours.get("compared_scan_id") is None:
         raise NotChecked(
             "this is the first report, so there is nothing to compare it with. "
-            "Run again"
+            "The paths in it are what later runs compare against, so look at them "
+            "in kraai"
         )
-    # By kraai's clock, not the runner's. Also what other scans found in between,
-    # such as a daily one that ran right after the deployment.
-    since = settings.since or _time(str(ours["requested_at"])) - settings.window
-    found = await new_paths(api, since, settings.fail_on)
+    # By kraai's clock, not the runner's.
+    asked = _time(str(ours["requested_at"]))
+    if settings.since is not None and settings.since > asked:
+        raise NotChecked("since is later than the scan, so nothing would count")
+    since = settings.since or asked - settings.window
+    found = await new_paths(api, since, ours, settings.fail_on)
     if not found:
         say(f"No new paths since {since.isoformat()}.")
         return PASSED
-    say(f"New paths since {since.isoformat()}: {len(found)}")
+    say(f"New or changed paths since {since.isoformat()}: {len(found)}")
     for row in found:
         say(
-            f"- {_plain(row['principal_name'])} -> {_plain(row['account_name'])} "
-            f"({_plain(row['escalation'])}, cause: {_plain(row['cause'])}) "
-            f"path {_plain(row['path_digest'])}"
+            f"- {_plain(row['change'])}: {_plain(row['principal_name'])} -> "
+            f"{_plain(row['account_name'])} ({_plain(row['escalation'])}, "
+            f"cause: {_plain(row['cause'])}) path {_plain(row['path_digest'])}"
         )
     return NEW_PATHS
 
@@ -308,7 +370,10 @@ def main() -> int:
         )
     except NotChecked as error:
         print(f"kraai could not check: {error}.", file=sys.stderr)
-        return NOT_CHECKED
+    except Exception as error:  # noqa: BLE001
+        # Exit 1 means new paths, and the words of an error can quote the token.
+        print(f"kraai could not check: {type(error).__name__}.", file=sys.stderr)
+    return NOT_CHECKED
 
 
 if __name__ == "__main__":
